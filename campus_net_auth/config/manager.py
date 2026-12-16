@@ -146,10 +146,17 @@ class ConfigManager:
         """
         清理过期日志
 
+        注意：Windows 上日志文件正被 logging.FileHandler 打开着，
+        直接 os.rename 会抛 WinError 32（另一个程序正在使用此文件），
+        所以这里改成「复制后截断」：先拷贝旧内容到备份，再把原文件清空。
+        这样不需要释放句柄，也不会丢日志。
+
         Args:
             log_file: 日志文件路径
             retention_days: 日志保留天数
         """
+        import shutil
+
         try:
             if not os.path.exists(log_file):
                 return
@@ -158,14 +165,23 @@ class ConfigManager:
             file_age = datetime.now() - datetime.fromtimestamp(file_stats.st_mtime)
 
             if file_age > timedelta(days=retention_days):
-                # 备份旧日志
                 backup_name = f"{log_file}.{datetime.now().strftime('%Y%m%d')}"
-                os.rename(log_file, backup_name)
-                self.logger.info(f"已备份旧日志到: {backup_name}")
 
-                # 创建新日志文件
-                open(log_file, "w", encoding="utf-8").close()
-                self.logger.info("已创建新日志文件")
+                # 复制而不是改名：文件被 FileHandler 持有，改名会失败
+                try:
+                    shutil.copy2(log_file, backup_name)
+                    self.logger.info(f"已备份旧日志到: {backup_name}")
+                except Exception as e:
+                    self.logger.warning(f"备份旧日志失败，跳过清理: {e}")
+                    return
+
+                # 原地截断，保持 FileHandler 的句柄继续有效
+                try:
+                    with open(log_file, "w", encoding="utf-8"):
+                        pass
+                    self.logger.info("已清空当前日志文件")
+                except Exception as e:
+                    self.logger.warning(f"清空日志文件失败: {e}")
 
         except Exception as e:
             self.logger.error(f"清理日志失败: {e}")

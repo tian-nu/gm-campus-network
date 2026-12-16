@@ -9,6 +9,8 @@
 旧域名已全部下线，v3.0 只保留新系统的常量。
 """
 
+from .. import __version__
+
 
 class Constants:
     """系统常量"""
@@ -79,7 +81,8 @@ class Constants:
     LOG_FILE = "campus_net.log"
 
     # ==================== GUI 相关 ====================
-    WINDOW_TITLE = "校园网自动认证工具 v3.0"
+    # 标题里的版本号从包 __init__ 取，避免发版时漏改这里
+    WINDOW_TITLE = "校园网自动认证工具 v%s" % __version__
     WINDOW_SIZE = "675x975"
     MIN_WINDOW_SIZE = (600, 825)
 

@@ -41,11 +41,14 @@ class TestHeartbeatServiceProperties:
             request_times.append(time.time())
             mock_response = Mock()
             mock_response.status_code = 200
+            mock_response.__enter__ = lambda self: self
+            mock_response.__exit__ = lambda *a: False
             return mock_response
 
         service = HeartbeatService(interval=interval, timeout=1)
 
-        with patch('requests.get', side_effect=mock_get):
+        # 心跳复用 Session，patch 目标相应改为 requests.Session.get
+        with patch('requests.Session.get', side_effect=mock_get):
             service.start()
 
             # 等待足够时间让心跳执行几次
@@ -135,7 +138,10 @@ class TestReconnectServiceProperties:
                 f"Cooldown not enforced: interval {actual_interval} < cooldown {cooldown}"
 
     @given(st.floats(min_value=0.5, max_value=2.0))
-    @settings(max_examples=50)
+    # 这条用例会真的启动线程再 stop，线程创建 + join 本身就要几十毫秒，
+    # 机器一忙就会顶破 hypothesis 默认的 200ms deadline（实测 245ms），
+    # 表现为随机红一次、和被测逻辑毫无关系。线程测试一律关掉 deadline。
+    @settings(max_examples=50, deadline=None)
     def test_thread_graceful_shutdown_reconnect(self, timeout):
         """
         **Feature: campus-net-refactor, Property 5: Thread graceful shutdown**
@@ -210,7 +216,11 @@ class TestHeartbeatServiceUnit:
             service.stop()
 
     def test_success_callback(self):
-        """测试成功回调"""
+        """测试成功回调
+
+        心跳现在复用 Session（避免每轮新建连接池导致句柄堆积），
+        所以 patch 的目标是 ``requests.Session.get`` 而不是 ``requests.get``。
+        """
         success_called = []
 
         def on_success():
@@ -218,9 +228,11 @@ class TestHeartbeatServiceUnit:
 
         service = HeartbeatService(interval=1, on_success=on_success)
 
-        with patch('requests.get') as mock_get:
+        with patch('requests.Session.get') as mock_get:
             mock_response = Mock()
             mock_response.status_code = 200
+            mock_response.__enter__ = lambda self: self
+            mock_response.__exit__ = lambda *a: False
             mock_get.return_value = mock_response
 
             service.start()
@@ -230,7 +242,7 @@ class TestHeartbeatServiceUnit:
         assert len(success_called) > 0
 
     def test_failure_callback(self):
-        """测试失败回调"""
+        """测试失败回调（同样 patch Session.get）"""
         failures = []
 
         def on_failure(e):
@@ -238,7 +250,7 @@ class TestHeartbeatServiceUnit:
 
         service = HeartbeatService(interval=1, on_failure=on_failure)
 
-        with patch('requests.get', side_effect=Exception("Network error")):
+        with patch('requests.Session.get', side_effect=Exception("Network error")):
             service.start()
             time.sleep(1.5)
             service.stop()

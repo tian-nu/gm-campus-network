@@ -23,25 +23,44 @@ if sys.platform == "win32":
     PBT_POWERSETTINGCHANGE = 0x8013      # 电源设置变化
 
     # SetWindowLongPtr 在 32/64 位下名称不同
+    #
+    # 关键：ctypes 默认按 c_int 处理返回值、按 c_int 处理指针参数。
+    # 64 位下 WndProc 地址超过 2^31，不显式声明 argtypes/restype 会直接抛
+    # OverflowError: int too long to convert，监听静默失效；
+    # 即便设进去了，GetWindowLongPtrW 返回的 64 位地址也会被截断成 32 位。
     if ctypes.sizeof(ctypes.c_void_p) == 8:
         SetWindowLongPtr = ctypes.windll.user32.SetWindowLongPtrW
         GetWindowLongPtr = ctypes.windll.user32.GetWindowLongPtrW
-        GWLP_WNDPROC = -4
     else:
         SetWindowLongPtr = ctypes.windll.user32.SetWindowLongW
         GetWindowLongPtr = ctypes.windll.user32.GetWindowLongW
-        GWL_WNDPROC = -4
+
+    GWLP_WNDPROC = -4
+
+    # LONG_PTR 在 64 位是 8 字节，32 位是 4 字节
+    LONG_PTR = ctypes.c_ssize_t
+
+    SetWindowLongPtr.argtypes = [wintypes.HWND, ctypes.c_int, LONG_PTR]
+    SetWindowLongPtr.restype = LONG_PTR
+    GetWindowLongPtr.argtypes = [wintypes.HWND, ctypes.c_int]
+    GetWindowLongPtr.restype = LONG_PTR
 
     CallWindowProc = ctypes.windll.user32.CallWindowProcW
 
     # WndProc 类型
+    #   LRESULT  = LONG_PTR（64 位下不能用 c_long，会把返回值截断）
+    #   WPARAM   = UINT_PTR，LPARAM = LONG_PTR
     WNDPROC = ctypes.WINFUNCTYPE(
-        ctypes.c_long,   # LRESULT
-        ctypes.c_void_p, # HWND
-        ctypes.c_uint,   # MSG
-        ctypes.c_void_p, # WPARAM
-        ctypes.c_void_p, # LPARAM
+        LONG_PTR,               # LRESULT
+        wintypes.HWND,          # HWND
+        ctypes.c_uint,          # MSG (UINT)
+        ctypes.c_size_t,        # WPARAM (UINT_PTR)
+        ctypes.c_ssize_t,       # LPARAM (LONG_PTR)
     )
+
+    CallWindowProc.argtypes = [LONG_PTR, wintypes.HWND, ctypes.c_uint,
+                               ctypes.c_size_t, ctypes.c_ssize_t]
+    CallWindowProc.restype = LONG_PTR
 
 
 class PowerMonitor:
@@ -102,7 +121,7 @@ class PowerMonitor:
                 return
 
             # 保存原始 WndProc
-            self._original_wndproc = GetWindowLongPtr(hwnd, GWLP_WNDPROC if ctypes.sizeof(ctypes.c_void_p) == 4 else -4)
+            self._original_wndproc = GetWindowLongPtr(hwnd, GWLP_WNDPROC)
             if not self._original_wndproc:
                 self.logger.error("无法获取原始 WndProc")
                 return
@@ -139,7 +158,7 @@ class PowerMonitor:
             # 替换 WndProc
             result = SetWindowLongPtr(
                 hwnd,
-                GWLP_WNDPROC if ctypes.sizeof(ctypes.c_void_p) == 4 else -4,
+                GWLP_WNDPROC,
                 ctypes.cast(self._new_wndproc, ctypes.c_void_p).value,
             )
 
@@ -167,7 +186,7 @@ class PowerMonitor:
             if hwnd:
                 SetWindowLongPtr(
                     hwnd,
-                    GWLP_WNDPROC if ctypes.sizeof(ctypes.c_void_p) == 4 else -4,
+                    GWLP_WNDPROC,
                     self._original_wndproc,
                 )
         except Exception as e:

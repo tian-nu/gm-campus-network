@@ -86,6 +86,8 @@ def cmd_daemon(interval: int = None) -> int:
     开机自启时网卡可能还没起来，所以启动阶段用短间隔重试，
     连续失败再逐步拉长，避免把账号认证次数打满。
     """
+    from campus_net_auth.core.constants import Constants
+
     config, logger, auth = _load()
     username = (config.get("username") or "").strip()
     password = (config.get("password") or "").strip()
@@ -110,6 +112,7 @@ def cmd_daemon(interval: int = None) -> int:
     failures = 0
     last_attempt = 0.0
     next_check = time.time()
+    password_expired = False
 
     while not stopping["flag"]:
         now = time.time()
@@ -125,6 +128,13 @@ def cmd_daemon(interval: int = None) -> int:
                 next_check = now + check_interval
                 continue
 
+            # 密码过期后不要再打认证接口：学校每 3 个月强制改密，
+            # 继续重试只会把「认证次数过多」的封禁刷出来，而且日志会一直刷。
+            # 这里跟 ReconnectService 用同一个判据（Constants.PASSWORD_EXPIRED_MARK）。
+            if password_expired:
+                next_check = now + 300
+                continue
+
             # 需要认证：失败后退避，别把账号认证次数刷爆
             wait = min(cooldown * (2 ** min(failures, 4)), 600)
             if now - last_attempt < wait:
@@ -137,10 +147,15 @@ def cmd_daemon(interval: int = None) -> int:
             if ok:
                 logger.info("登录成功：%s", msg)
                 failures = 0
+                password_expired = False
                 next_check = time.time() + check_interval
             else:
                 failures += 1
                 logger.warning("登录失败：%s", msg)
+                if Constants.PASSWORD_EXPIRED_MARK in (msg or ""):
+                    password_expired = True
+                    logger.error(
+                        "密码已过期，已停止自动重试。请到统一身份认证修改密码后重启 daemon")
                 next_check = time.time() + min(cooldown * (2 ** min(failures, 4)), 600)
 
         except Exception as e:

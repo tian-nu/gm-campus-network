@@ -66,6 +66,14 @@ class CampusNetApp:
         self.network_monitor: Optional[NetworkMonitor] = None
         self.network_event_handler: Optional[NetworkEventHandler] = None
 
+        # 状态刷新：复用同一个后台线程，不要每 10 秒新建一个
+        # （以前每次 _check_status_async 都 threading.Thread().start()，
+        #  线程里又发 HTTPS 请求，连接资源要等 GC 才回收，
+        #  实测句柄每分钟涨 12 个，挂一天就是一万多。）
+        self._status_thread: Optional[threading.Thread] = None
+        self._status_stop = threading.Event()   # 退出时置位，线程结束
+        self._status_wake = threading.Event()   # 敲一下，立刻做下一轮
+
         # 初始化托盘
         self.tray = SystemTray(
             on_show=self._restore_window,
@@ -269,7 +277,14 @@ class CampusNetApp:
                 self.heartbeat_service = HeartbeatService(
                     interval=self.config.get("heartbeat_interval", 120),
                     url=self.config.get("heartbeat_url", Constants.DEFAULT_HEARTBEAT_URL),
-                    timeout=self.config.get("timeout", 10)
+                    timeout=self.config.get("timeout", 10),
+                    # 心跳失败 = 网络很可能断了，立刻叫醒重连服务去检测。
+                    # 不这么做就只能等重连自己的检测周期（最长 60 秒），
+                    # 用户会明显感觉到"断网了但程序没反应"。
+                    on_failure=lambda e: (
+                        self.reconnect_service.wake()
+                        if self.reconnect_service else None
+                    ),
                 )
             self.heartbeat_service.start()
 
@@ -291,7 +306,6 @@ class CampusNetApp:
                     login_func=lambda: self.authenticator.login(
                         self.authenticator.username or "",
                         self.authenticator.password or "",
-                        force=True  # 重连服务已检测断网，跳过 login 内二次检测
                     ),
                     on_reconnect_success=self._on_reconnect_success,
                     on_reconnect_failure=self._on_reconnect_failure,
@@ -411,13 +425,15 @@ class CampusNetApp:
             self.reconnect_service.trigger_immediate_check()
             self.logger.info("已触发重连服务立即检测")
         else:
-            # 没有重连服务则直接登录
-            success, message = self.authenticator.login(
-                self.authenticator.username,
-                self.authenticator.password,
-                force=True,
-            )
-            self.root.after(0, lambda: self._on_login_finished(success, message))
+            def _worker() -> None:
+                success, message = self.authenticator.login(
+                    self.authenticator.username,
+                    self.authenticator.password,
+                )
+                self.root.after(0, lambda: self._on_login_finished(success, message))
+
+            threading.Thread(target=_worker, daemon=True).start()
+            self.logger.info("唤醒后重连已在后台线程启动")
 
     def _on_reconnect_required(self) -> None:
         """网络变化事件触发重连 — 由 NetworkEventHandler 调用"""
@@ -432,6 +448,12 @@ class CampusNetApp:
         settings["username"] = username
         settings["password"] = password if settings.get("remember_password") else ""
         settings["mac_address"] = self.config.get("mac_address", "")
+
+        # 界面里没有的配置项（代拨账号、退避参数等）要原样保留，
+        # 否则用户手填的 proxy_account 会在保存一次设置后凭空消失。
+        merged = dict(self.config)
+        merged.update(settings)
+        settings = merged
 
         # 处理开机自启
         old_startup = self.config.get("startup", False)
@@ -463,7 +485,15 @@ class CampusNetApp:
             )
 
         # 重新配置日志
+        #
+        # setup_logging() 开头会把 root logger 的 handler 全清掉，
+        # 连 GUI 日志处理器一起摘了——保存一次设置，日志页就再也不更新。
+        # 所以这里重新挂回去，并丢掉旧引用。
+        if self.gui_log_handler:
+            remove_handler(self.gui_log_handler)
+            self.gui_log_handler = None
         setup_logging(settings.get("debug_mode", False), Constants.LOG_FILE)
+        self.gui_log_handler = add_gui_handler(self._on_log_message)
 
         # 重启服务（不等待线程退出，避免阻塞 UI）
         self._stop_services(timeout=0.0)
@@ -525,16 +555,61 @@ class CampusNetApp:
         self.root.after(10000, self._schedule_status_update)
 
     def _check_status_async(self) -> None:
-        """异步检查状态"""
-        def check():
-            try:
-                network_ok = self.authenticator.detect_network_status()
-                login_ok = self.authenticator.is_logged_in
-                self.root.after(0, lambda: self._update_status_ui(network_ok, login_ok))
-            except Exception:
-                pass  # 静默失败，避免日志刷屏
+        """异步检查状态
 
-        threading.Thread(target=check, daemon=True).start()
+        启动一个常驻后台线程轮询，而不是每次调用都新建线程。
+        新建线程本身不贵，贵的是线程里那次 HTTPS 请求——
+        requests 的连接池和 socket 要等 GC 才回收，
+        每 10 秒一次的话句柄会稳定累积（实测 +12/分钟）。
+        """
+        if self._status_thread is not None and self._status_thread.is_alive():
+            # 线程已在跑，敲一下让它立刻做下一轮即可
+            self._status_wake.set()
+            return
+
+        self._status_thread = threading.Thread(
+            target=self._status_loop, name="StatusPoller", daemon=True)
+        self._status_thread.start()
+
+    def _status_loop(self) -> None:
+        """常驻状态轮询线程"""
+        while not self._status_stop.is_set():
+            self._status_worker_once()
+            self._fetch_network_info_async()
+            # 正常等 10 秒；被 _status_wake 敲醒就立刻再来一轮
+            self._status_wake.wait(10.0)
+            self._status_wake.clear()
+
+    def _status_worker_once(self) -> None:
+        """跑一次状态检测并更新 UI"""
+        try:
+            network_ok = self.authenticator.detect_network_status()
+            login_ok = self.authenticator.is_logged_in
+            self.root.after(0, lambda: self._update_status_ui(network_ok, login_ok))
+        except Exception:
+            pass  # 静默失败，避免日志刷屏
+
+    def _fetch_network_info_async(self) -> None:
+        """
+        刷新网卡信息（IP/MAC/设备名/WLAN 状态）。
+
+        必须放在 _status_loop 里跑，不要每次新建线程：
+        get_network_info 会起 subprocess（netsh/ipconfig），
+        每 10 秒一个新线程的话句柄会稳定累积。
+        """
+        try:
+            network_info = NetworkInfo.get_network_info(self.config)
+            net_names = NetworkInfo.get_connected_network_names()
+            wlan_status = NetworkInfo.get_wlan_status()
+            self.root.after(0, lambda: (
+                self.login_tab.update_network_info(
+                    network_info["ip"], network_info["mac"]
+                ),
+                self.login_tab.update_network_name(net_names),
+                self.login_tab.update_wlan_status(wlan_status),
+            ))
+        except Exception:
+            pass
 
     def _update_status_ui(self, network_ok: bool, login_ok: bool) -> None:
         """更新状态 UI"""
@@ -549,23 +624,9 @@ class CampusNetApp:
         else:
             self.tray.update_status(SystemTray.STATUS_RECONNECTING)
 
-        # 异步更新网络信息（IP/MAC/设备名/WLAN状态），确保设备变化后同步
-        def _fetch_and_update():
-            try:
-                network_info = NetworkInfo.get_network_info(self.config)
-                net_names = NetworkInfo.get_connected_network_names()
-                wlan_status = NetworkInfo.get_wlan_status()
-                self.root.after(0, lambda: (
-                    self.login_tab.update_network_info(
-                        network_info["ip"], network_info["mac"]
-                    ),
-                    self.login_tab.update_network_name(net_names),
-                    self.login_tab.update_wlan_status(wlan_status),
-                ))
-            except Exception:
-                pass
-
-        threading.Thread(target=_fetch_and_update, daemon=True).start()
+        # 网络信息（IP/MAC/设备名/WLAN状态）由 _status_loop 在同一轮里顺带刷新，
+        # 这里不再另起线程——以前每 10 秒新建一个线程跑 subprocess，
+        # 句柄会跟着涨。
 
     def _auto_login(self) -> None:
         """自动登录（白名单检查在后台线程，避免阻塞 UI）"""
@@ -600,9 +661,18 @@ class CampusNetApp:
         settings["username"] = username
         settings["password"] = password if settings.get("remember_password") else ""
         settings["mac_address"] = self.config.get("mac_address", "")
-        self.config_manager.save(settings)
+        # 同 _on_save_settings：界面没有的键要保留
+        merged = dict(self.config)
+        merged.update(settings)
+        self.config_manager.save(merged)
 
         # 停止服务（daemon 线程会被自动回收，仅给 1 秒缓冲）
+        # 先停状态轮询线程，它会在退出后还去碰 self.root
+        self._status_stop.set()
+        self._status_wake.set()
+        if self._status_thread is not None and self._status_thread.is_alive():
+            self._status_thread.join(timeout=1.0)
+
         # 先停止电源监听器（需要在窗口销毁前恢复 WndProc）
         if self.power_monitor:
             self.power_monitor.stop()

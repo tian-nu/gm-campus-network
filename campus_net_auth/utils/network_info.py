@@ -28,6 +28,28 @@ VIRTUAL_ADAPTER_KEYWORDS = (
     "loopback", "bluetooth", "蓝牙", "wsl", "docker",
 )
 
+# netsh 输出的状态词：中文系统是「已连接/已断开/已启用/已禁用」，
+# 英文系统才是 connected/disconnected/enabled/disabled。
+# 以前只判英文，中文系统上这些判断全部失效——网络名拿不到、
+# WLAN 状态永远返回 DISABLED，界面就会误报「WLAN 已关闭」。
+CONNECTED_TOKENS = ("connected", "已连接")
+DISCONNECTED_TOKENS = ("disconnected", "已断开")
+ENABLED_TOKENS = ("enabled", "已启用")
+DISABLED_TOKENS = ("disabled", "已禁用")
+
+
+def _one_line(text: str, limit: int = 160) -> str:
+    """
+    把多行命令输出压成一行，供 DEBUG 日志用。
+
+    netsh / ipconfig 的输出全是换行，直接丢进 logger 会被拆成几十行，
+    日志文件瞬间被原始输出刷满，真正有用的信息反而找不到。
+    """
+    if not text:
+        return ""
+    collapsed = " ".join(text.split())
+    return collapsed[:limit] + ("..." if len(collapsed) > limit else "")
+
 
 def _decode_output(value) -> str:
     """
@@ -80,6 +102,9 @@ class NetworkInfo:
     _cached_network_names: Optional[Set[str]] = None
     _cache_time: float = 0.0
     _CACHE_TTL: float = 30.0  # 缓存有效期（秒）
+
+    # 注册表网络配置文件需要管理员权限，读不到就置 True 不再重试
+    _registry_unavailable: bool = False
 
     # ------------------------------------------------------------------ 网卡选择
 
@@ -265,8 +290,12 @@ class NetworkInfo:
         except Exception:
             pass
 
-        cls._logger.warning("无法获取 IP 地址，使用默认值")
-        return "10.0.0.1"
+        # 拿不到就返回空串，别编一个假 IP。
+        # 以前这里返回 "10.0.0.1"，它通过了 is_valid_ip 和 _device() 的校验，
+        # 结果拿这个根本不存在的地址去认证，报出来的是莫名其妙的失败，
+        # 而不是「没有拿到有效的内网 IP」这种能指导用户排查的提示。
+        cls._logger.warning("无法获取 IP 地址，返回空值")
+        return ""
 
     @classmethod
     def get_mac_address(cls, config: Optional[dict[str, object]] = None) -> str:
@@ -306,8 +335,10 @@ class NetworkInfo:
         except Exception:
             pass
 
-        NetworkInfo._logger.warning("无法获取 MAC 地址，使用默认值")
-        return "00:00:00:00:00:00"
+        # 同 get_ip_address：宁可返回空串让上层报错，也不要编一个全零 MAC
+        # 拿去认证——服务端只会回一句"设备不认识"，排查成本极高。
+        NetworkInfo._logger.warning("无法获取 MAC 地址，返回空值")
+        return ""
 
     @classmethod
     def get_network_info(cls, config: Optional[dict] = None) -> dict:
@@ -402,7 +433,9 @@ class NetworkInfo:
                     result["proxy_type"] = "system"
                     result["proxy_address"] = proxy_server
                     result["warning"] = f"检测到系统代理已开启: {proxy_server}"
-                    NetworkInfo._logger.warning(f"系统代理已开启: {proxy_server}")
+                    # 用 debug 而不是 warning：认证请求本来就走直连，
+                    # 开着代理是正常使用场景，不该每次登录都刷一条警告
+                    NetworkInfo._logger.debug(f"系统代理已开启: {proxy_server}")
             except FileNotFoundError:
                 pass
 
@@ -419,6 +452,7 @@ class NetworkInfo:
                 result["proxy_type"] = "env"
                 result["proxy_address"] = proxy_value
                 result["warning"] = f"检测到环境变量代理({env_var}): {proxy_value}"
+                # 这条留 warning：环境变量代理是用户手动设的，容易被遗忘
                 NetworkInfo._logger.warning(f"环境变量代理 {env_var}: {proxy_value}")
                 break
 
@@ -438,7 +472,7 @@ class NetworkInfo:
                         result["proxy_type"] = "port"
                         result["proxy_address"] = f"127.0.0.1:{port}"
                         result["warning"] = f"检测到本地端口 {port} 可能在运行代理软件"
-                        NetworkInfo._logger.warning(f"检测到本地代理端口: {port}")
+                        NetworkInfo._logger.debug(f"检测到本地代理端口: {port}")
             except Exception:
                 pass
 
@@ -447,16 +481,38 @@ class NetworkInfo:
     @staticmethod
     def check_proxy_before_login() -> tuple:
         """
-        登录前检查代理状态
+        登录前检查代理状态。
 
         Returns:
-            tuple: (has_proxy: bool, warning_message: str)
+            tuple: (blocks_login: bool, warning_message: str)
+
+        注意这里的判据不是"有没有代理"，而是"代理会不会干扰认证"。
+
+        认证相关的请求（authenticator 里的 session）都显式设了
+        ``trust_env = False`` + ``proxies = {"http": None, "https": None}``，
+        系统代理和本地代理端口一律绕过，所以开着 Clash 并不影响登录——
+        以前这里只要发现代理就弹"可能导致封禁30分钟"，属于误报，
+        用户天天看到也就当耳旁风了，真出问题时反而不看。
+
+        真正需要提醒的只有一种：环境变量代理。它会被某些不读 session 配置的
+        代码路径（以及用户自己写脚本）带上，而且用户往往忘了自己设过。
         """
         proxy_info = NetworkInfo.detect_proxy()
 
-        if proxy_info["has_proxy"]:
-            warning = f"⚠️ 检测到代理已开启\n\n{proxy_info['warning']}\n\n开着代理登录可能导致账号被封禁30分钟！\n建议先关闭代理后再登录。"
+        # 只有环境变量代理才可能真的混进请求里
+        if proxy_info.get("has_proxy") and proxy_info.get("proxy_type") == "env":
+            warning = (
+                "检测到环境变量代理：%s\n\n"
+                "程序自身会绕过它，但如果认证失败，建议先清掉这个变量再试。"
+                % proxy_info.get("proxy_address", "")
+            )
             return True, warning
+
+        # 系统代理 / 本地代理端口：认证请求已经直连，不必打扰用户
+        if proxy_info.get("has_proxy"):
+            NetworkInfo._logger.debug(
+                "检测到代理（%s: %s），认证请求已配置为直连，不影响登录",
+                proxy_info.get("proxy_type"), proxy_info.get("proxy_address"))
 
         return False, ""
 
@@ -478,13 +534,15 @@ class NetworkInfo:
         names: Set[str] = set()
 
         # 方法1: netsh interface show interface（最快最可靠）
+        # 注意：中文系统输出是「已连接」，英文才是 connected，两种都要认。
         try:
             result = _run_subprocess(
                 ["netsh", "interface", "show", "interface"], timeout=2)
-            NetworkInfo._logger.debug(f"netsh interface 原始输出: {result.stdout[:200]}")
+            NetworkInfo._logger.debug(
+                "netsh interface 原始输出: %s", _one_line(result.stdout))
             for line in result.stdout.split('\n'):
                 tokens = line.split()
-                if len(tokens) >= 4 and tokens[1].lower() == 'connected':
+                if len(tokens) >= 4 and tokens[1].lower() in CONNECTED_TOKENS:
                     name = " ".join(tokens[3:])
                     if name:
                         names.add(name)
@@ -496,7 +554,8 @@ class NetworkInfo:
         try:
             result = _run_subprocess(
                 ["netsh", "wlan", "show", "interfaces"], timeout=2)
-            NetworkInfo._logger.debug(f"netsh wlan 原始输出: {result.stdout[:200]}")
+            NetworkInfo._logger.debug(
+                "netsh wlan 原始输出: %s", _one_line(result.stdout))
             for line in result.stdout.split('\n'):
                 line_stripped = line.strip()
                 if 'SSID' in line_stripped and 'BSSID' not in line_stripped:
@@ -526,7 +585,16 @@ class NetworkInfo:
                 NetworkInfo._logger.debug(f"ipconfig 解析失败: {e}")
 
         # 方法4: Windows 网络配置文件（注册表）
-        if not names:
+        #
+        # 这里拿到的是「网络名」（宿舍里看到的 GM-living / 东1-living），
+        # 和前三种方法拿到的「网卡名」（以太网 / WLAN）完全是两回事。
+        # 白名单比对的是网络名，所以这一步必须无条件执行——
+        # 以前写成 if not names，前面拿到网卡名后就永远轮不到它，
+        # 结果白名单一条都匹配不上，自动登录被静默跳过。
+        #
+        # 注意：这个注册表键默认只有管理员能读，普通权限会报 WinError 5。
+        # 记一个标记，失败一次就不再重试，否则每 10 秒轮询都会刷一条拒绝访问。
+        if not NetworkInfo._registry_unavailable:
             try:
                 import winreg
                 key_path = (r"SOFTWARE\Microsoft\Windows NT"
@@ -555,6 +623,11 @@ class NetworkInfo:
                     except OSError:
                         break
                 winreg.CloseKey(key)
+            except PermissionError:
+                # 普通权限读不到，静默降级到前三种方法，只提示一次
+                NetworkInfo._registry_unavailable = True
+                NetworkInfo._logger.info(
+                    "读取网络配置文件需要管理员权限，白名单改用网卡名比对")
             except Exception as e:
                 NetworkInfo._logger.debug(f"获取网络配置文件失败: {e}")
 
@@ -599,9 +672,9 @@ class NetworkInfo:
 
                     if is_wireless:
                         has_wireless_adapter = True
-                        if admin_state == "enabled":
+                        if admin_state in ENABLED_TOKENS:
                             wireless_enabled = True
-                        if conn_state == "connected":
+                        if conn_state in CONNECTED_TOKENS:
                             wireless_connected = True
         except Exception as e:
             cls._logger.debug(f"检测无线接口失败: {e}")
@@ -669,11 +742,17 @@ class NetworkInfo:
             return True
 
         # 检查是否匹配
-        whitelist_lower = {w.strip().lower() for w in whitelist if w.strip()}
+        #
+        # 用「包含」而不是全等：SSID 常带后缀（GM-living-5G、东1-living_2.4G），
+        # 白名单里通常只写主干。同时忽略大小写和首尾空白。
+        whitelist_lower = [w.strip().lower() for w in whitelist if w.strip()]
         for name in connected_names:
-            if name.lower() in whitelist_lower:
-                NetworkInfo._logger.info(f"当前网络 '{name}' 在白名单中，允许操作")
-                return True
+            name_lower = name.strip().lower()
+            for want in whitelist_lower:
+                if want and want in name_lower:
+                    NetworkInfo._logger.info(
+                        f"当前网络 '{name}' 命中白名单 '{want}'，允许操作")
+                    return True
 
         NetworkInfo._logger.warning(
             f"当前网络 {connected_names} 不在白名单 {whitelist} 中，跳过操作"

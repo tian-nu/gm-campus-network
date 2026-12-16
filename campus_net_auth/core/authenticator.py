@@ -151,7 +151,16 @@ class CampusNetAuthenticator:
                 "如果显示 169.254.x.x 说明 DHCP 没拿到地址，重新插拔或等几秒。" % (ip or "空")
             )
 
-        return {"ip": ip, "mac": self._normalize_mac(mac), "adapter": adapter}
+        normalized_mac = self._normalize_mac(mac)
+        if not normalized_mac:
+            # 服务端靠 IP+MAC 认设备，MAC 缺失时认证必然失败，
+            # 提前拦下来说清楚，比让服务端回一句"设备不认识"好排查。
+            raise AuthError(
+                "没有拿到有效的 MAC 地址（当前 %s）。请在设置里手动填写 MAC，"
+                "或检查网卡是否被禁用。" % (mac or "空")
+            )
+
+        return {"ip": ip, "mac": normalized_mac, "adapter": adapter}
 
     @staticmethod
     def _normalize_mac(mac: str) -> str:
@@ -467,9 +476,29 @@ class CampusNetAuthenticator:
 
         流程：
           1. GET /sso/authorize → 302 到 SSO 登录页
-          2. 解析登录页的 __RequestVerificationToken
+          2. 解析登录页的表单字段（2026-12 改版后是 Nova 框架）
           3. POST 用户名/密码 → 302 到 /Sso/Auth2 → 302 回门户 /oauth.html?code=...
           4. 用 code 调 /oauth/query_user_info 换认证
+
+        页面结构说明（2026-12 实测）：
+          学校把登录页换成了 Nova 框架，原来那套 ASP.NET 的
+          ``__RequestVerificationToken`` 没了，现在的字段是：
+
+            <form action="/Admin/User/Login?r=..." method="post" id="cube-login">
+              <input type="text"     name="username">
+              <input type="hidden"   name="password" id="pwd">   ← 提交值写这里
+              <input type="checkbox" name="remember" value="true">
+              <input type="hidden"   name="pubKey">
+              <input type="hidden"   name="pkey">
+            </form>
+
+          密码在 JS 里走 ``encryptPwd()``：用 ``#pkey_container`` 里的 RSA 公钥
+          加密后写进 ``#pwd``。但实测该容器是空的（服务端没下发公钥），
+          页面的判断是 ``key && key.length > 0 ? 加密 : 明文``，
+          所以**实际提交的是明文密码**。
+
+          这里保留 RSA 分支：万一以后服务端开始下发公钥，
+          能自动识别并加密，不用再改一次代码。
         """
         authorize_url = self._build_authorize_url(dev)
 
@@ -493,18 +522,29 @@ class CampusNetAuthenticator:
         if "/Admin/User/Login" not in resp.url:
             return False, "SSO 未按预期跳转到登录页（当前 %s）" % resp.url
 
-        token = self._extract_csrf(resp.text)
-        if not token:
-            return False, "SSO 登录页没找到 __RequestVerificationToken，页面结构可能变了"
+        form_action, fields = self._parse_login_form(resp.text, resp.url)
+        if not fields:
+            return False, "SSO 登录页没找到登录表单，页面结构可能又变了"
 
-        form_action = urljoin(resp.url, urlparse(resp.url).path + "?" + (urlparse(resp.url).query or ""))
+        # 密码是否需要 RSA 加密：页面里 pkey_container 有值就加密
+        password_value = self.password or ""
+        pubkey = self._extract_rsa_pubkey(resp.text)
+        if pubkey:
+            try:
+                password_value = self._rsa_encrypt(password_value, pubkey)
+                self.logger.info("SSO 登录页下发了 RSA 公钥，密码已加密提交")
+            except Exception as e:
+                # 加密失败就退回明文，总比直接失败强
+                self.logger.warning("RSA 加密失败，改发明文：%s", e)
+                password_value = self.password or ""
+
+        fields["username"] = self.username or ""
+        fields["password"] = password_value
+        fields.setdefault("remember", "true")
+
         try:
-            resp = sso.post(form_action, data={
-                "username": self.username,
-                "password": self.password,
-                "remember": "true",
-                "__RequestVerificationToken": token,
-            }, timeout=self.timeout, allow_redirects=True)
+            resp = sso.post(form_action, data=fields,
+                            timeout=self.timeout, allow_redirects=True)
         except requests.RequestException as e:
             return False, "SSO 登录请求失败：%s" % e
 
@@ -514,6 +554,90 @@ class CampusNetAuthenticator:
 
         # 没拿到 code，说明密码错了或者账号状态异常
         return False, self._extract_sso_error(resp.text) or "SSO 登录未返回授权码（可能账号或密码错误）"
+
+    @classmethod
+    def _parse_login_form(cls, html: str, page_url: str) -> Tuple[str, dict]:
+        """
+        解析 SSO 登录页的 form action 和需要提交的字段。
+
+        返回 (action_url, fields)。fields 里先放好页面上的隐藏字段和空值，
+        调用方再往里塞 username / password。
+
+        兼容两代页面：
+          - 新版 Nova（2026-12 起）：无 token，字段是 username/password/remember
+          - 旧版 ASP.NET：有 __RequestVerificationToken
+        """
+        # 取 form action，没写就用当前 URL
+        action = page_url
+        m = re.search(r'<form[^>]*\baction="([^"]*)"', html, re.I)
+        if m:
+            action = urljoin(page_url, m.group(1).replace("&amp;", "&"))
+
+        fields: dict = {}
+
+        # 收集所有隐藏字段（type=hidden）的 name/value
+        for tag in re.finditer(r"<input[^>]*>", html, re.I):
+            raw = tag.group(0)
+            if not re.search(r'type="hidden"', raw, re.I):
+                continue
+            name_m = re.search(r'\bname="([^"]*)"', raw, re.I)
+            if not name_m:
+                continue
+            name = name_m.group(1)
+            if not name:
+                continue
+            value_m = re.search(r'\bvalue="([^"]*)"', raw, re.I)
+            fields[name] = value_m.group(1) if value_m else ""
+
+        # 至少要能认出登录表单，否则说明页面结构又变了
+        has_username = re.search(r'<input[^>]*\bname="username"', html, re.I)
+        has_password = re.search(r'<input[^>]*\bname="password"', html, re.I)
+        if not (has_username and has_password):
+            return action, {}
+
+        return action, fields
+
+    @staticmethod
+    def _extract_rsa_pubkey(html: str) -> str:
+        """
+        取页面里的 RSA 公钥。
+
+        新版页面把公钥放在 ``#pkey_container`` 的 value 上；
+        实测目前为空（服务端没下发），这时返回空串，走明文提交。
+        """
+        m = re.search(
+            r'id="pkey_container"[^>]*\bvalue="([^"]+)"', html, re.I)
+        if m:
+            return m.group(1).strip()
+        # 兼容顺序反过来写的
+        m = re.search(
+            r'value="([^"]+)"[^>]*id="pkey_container"', html, re.I)
+        return m.group(1).strip() if m else ""
+
+    @staticmethod
+    def _rsa_encrypt(plain: str, pubkey_b64: str) -> str:
+        """
+        用页面下发的公钥做 RSA/PKCS1v1.5 加密，输出 base64。
+
+        等价于页面里的 ``new JSEncrypt().setPublicKey(key).encrypt(text)``。
+        JSEncrypt 默认就是 PKCS#1 v1.5 + base64。
+
+        只依赖 cryptography；没装就抛异常，由调用方退回明文。
+        """
+        import base64
+
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+
+        pem = pubkey_b64.strip()
+        if "BEGIN" not in pem:
+            # 裸 base64 的 SubjectPublicKeyInfo，补上 PEM 头尾
+            body = "\n".join(pem[i:i + 64] for i in range(0, len(pem), 64))
+            pem = "-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----" % body
+
+        key = serialization.load_pem_public_key(pem.encode("ascii"))
+        cipher = key.encrypt(plain.encode("utf-8"), padding.PKCS1v15())
+        return base64.b64encode(cipher).decode("ascii")
 
     def _exchange_code(self, dev: dict, code: str) -> Tuple[bool, str]:
         """用 SSO 的 code 换门户认证"""

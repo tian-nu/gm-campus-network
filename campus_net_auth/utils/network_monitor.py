@@ -264,7 +264,17 @@ class NetworkMonitor:
                 self.logger.error(f"事件回调异常: {e}")
 
     def _get_current_ip(self) -> str:
-        """获取当前IP地址"""
+        """
+        获取当前 IP 地址。
+
+        优先用路由表选出的主用网卡 IP：本机装了 Radmin VPN 时，
+        "连 114.114.114.114 看源地址" 会抓到 26.x 的虚拟网卡地址，
+        和认证器实际使用的 IP 不一致，导致误判成"IP 变了"而反复重连。
+        """
+        primary = self._get_primary_adapter()
+        if primary:
+            return primary
+
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.settimeout(2)
@@ -286,17 +296,39 @@ class NetworkMonitor:
         return ""
 
     def _get_primary_adapter(self) -> str:
-        """获取主网卡名称"""
+        """
+        获取主网卡（返回其接口 IP，和 NetworkInfo 的判据保持一致）。
+
+        route print 的列是：
+            目标            掩码            网关          接口          metric
+        0.0.0.0        0.0.0.0     10.111.55.254   10.111.50.221      25
+
+        以前取 parts[-1]，拿到的是 metric（"25"），不是网卡——
+        主网卡永远等于 "25"，等于永远检测不到网卡变化。
+        """
         try:
             result = _run_hidden_command(["route", "print", "0.0.0.0"], timeout=3)
 
-            lines = result.stdout.split('\n')
-            for line in lines:
-                if '0.0.0.0' in line and 'Gateway' not in line:
-                    parts = line.split()
-                    if len(parts) >= 4:
-                        adapter = parts[-1]
-                        return adapter
+            best = None  # (metric, interface_ip)
+            for line in result.stdout.split('\n'):
+                parts = line.split()
+                if len(parts) < 5:
+                    continue
+                # 只要默认路由：目标 0.0.0.0 且掩码 0.0.0.0
+                if parts[0] != '0.0.0.0' or parts[1] != '0.0.0.0':
+                    continue
+                interface_ip = parts[3]
+                if interface_ip.count('.') != 3:
+                    continue
+                try:
+                    metric = int(parts[-1])
+                except ValueError:
+                    metric = 99999
+                if best is None or metric < best[0]:
+                    best = (metric, interface_ip)
+
+            if best:
+                return best[1]
 
         except Exception as e:
             self.logger.debug(f"获取主网卡失败: {e}")
@@ -326,17 +358,35 @@ class NetworkMonitor:
         return adapters
 
     def _get_default_gateway(self) -> str:
-        """获取默认网关"""
-        try:
-            result = _run_hidden_command(["ipconfig"], timeout=3)
+        """
+        获取默认网关。
 
-            lines = result.stdout.split('\n')
-            for i, line in enumerate(lines):
-                if '默认网关' in line or 'Default Gateway' in line:
-                    if ':' in line:
-                        gateway = line.split(':')[-1].strip()
-                        if gateway and gateway != '':
-                            return gateway
+        不能直接取 ipconfig 里第一个「默认网关」——机器上有 Radmin VPN 时，
+        那一段排在前面，拿到的是 26.0.0.1 这种虚拟网卡的网关，
+        而真正上网走的是物理网卡。改成按路由表 metric 取最小的默认路由。
+        """
+        try:
+            result = _run_hidden_command(["route", "print", "0.0.0.0"], timeout=3)
+
+            best = None  # (metric, gateway)
+            for line in result.stdout.split('\n'):
+                parts = line.split()
+                if len(parts) < 5:
+                    continue
+                if parts[0] != '0.0.0.0' or parts[1] != '0.0.0.0':
+                    continue
+                gateway = parts[2]
+                if gateway.count('.') != 3 or gateway == '0.0.0.0':
+                    continue
+                try:
+                    metric = int(parts[-1])
+                except ValueError:
+                    metric = 99999
+                if best is None or metric < best[0]:
+                    best = (metric, gateway)
+
+            if best:
+                return best[1]
 
         except Exception as e:
             self.logger.debug(f"获取默认网关失败: {e}")

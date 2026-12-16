@@ -117,28 +117,38 @@ class HeartbeatService:
         """心跳工作线程"""
         # 禁用代理，避免因代理IP不一致导致封禁
         no_proxy = {"http": None, "https": None}
-        
-        while not self._stop_event.is_set():
-            try:
-                response = requests.get(self.url, timeout=self.timeout, proxies=no_proxy)
-                if response.status_code in [200, 204]:
-                    self.success_count += 1
-                    self.last_success_time = time.time()
-                    self.logger.debug("心跳成功")
-                    if self.on_success:
-                        self.on_success()
-                else:
+
+        # 复用一个 Session：requests.get() 每次都会新建连接池，
+        # 用完不关 response 的话 socket 句柄会一直堆着。
+        # 实测每轮心跳泄漏约 35 个句柄/分钟，挂一天就是五万多个。
+        session = requests.Session()
+        session.trust_env = False
+        session.proxies = no_proxy
+
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    with session.get(self.url, timeout=self.timeout) as response:
+                        if response.status_code in [200, 204]:
+                            self.success_count += 1
+                            self.last_success_time = time.time()
+                            self.logger.debug("心跳成功")
+                            if self.on_success:
+                                self.on_success()
+                        else:
+                            self.failure_count += 1
+                            self.logger.debug(f"心跳响应异常: {response.status_code}")
+
+                except Exception as e:
                     self.failure_count += 1
-                    self.logger.debug(f"心跳响应异常: {response.status_code}")
+                    self.logger.debug(f"心跳失败: {e}")
+                    if self.on_failure:
+                        self.on_failure(e)
 
-            except Exception as e:
-                self.failure_count += 1
-                self.logger.debug(f"心跳失败: {e}")
-                if self.on_failure:
-                    self.on_failure(e)
-
-            # 等待下一次心跳
-            self._stop_event.wait(self.interval)
+                # 等待下一次心跳
+                self._stop_event.wait(self.interval)
+        finally:
+            session.close()
 
     def update_config(self, interval: int = None, url: str = None, timeout: int = None) -> None:
         """更新配置"""
@@ -206,22 +216,42 @@ class ReconnectService:
         self._backoff_multiplier: float = 2.0  # 退避倍数
         
         # 动态检测间隔
+        #
+        # 原来上限是 300 秒，意味着网络稳定一段时间后，掉线最多要等 5 分钟
+        # 才被发现。实测（2026-12-16 00:18）就是卡在 300 秒上：
+        # 用户断网后程序一直没重连，只能手动点登录。
+        # 稳定时拉长间隔是为了省资源，但不能拿"多久才发现掉线"去换——
+        # 这里压到 60 秒，配合心跳失败主动唤醒（见 wake()），
+        # 实际发现掉线的延迟通常在 10~30 秒内。
         self._stable_count: int = 0  # 连续稳定检测次数
         self._current_interval: float = check_interval or Constants.DEFAULT_RECONNECT_INTERVAL
         self._min_interval: float = 10.0  # 最小检测间隔（秒）
-        self._max_interval: float = 300.0  # 最大检测间隔（秒）
-        self._interval_step: float = 30.0  # 每次增加的步长（秒）
-        self._stable_threshold: int = 10  # 连续稳定多少次后增加间隔
+        self._max_interval: float = 60.0  # 最大检测间隔（秒）
+        self._interval_step: float = 15.0  # 每次增加的步长（秒）
+        self._stable_threshold: int = 5  # 连续稳定多少次后增加间隔
 
         # 统计信息
         self.reconnect_count = 0
         self.success_count = 0
         self.failure_count = 0
 
+        # 唤醒信号：心跳失败/睡眠恢复时 set 一下，让 worker 立刻醒过来
+        self._wake_event = threading.Event()
+
     @property
     def is_running(self) -> bool:
         """是否正在运行"""
         return self._is_running and self._thread is not None and self._thread.is_alive()
+
+    def wake(self) -> None:
+        """
+        打断当前的等待，立刻做一次网络检测。
+
+        心跳失败或系统从睡眠恢复时调用——这两个信号都强烈暗示网络状态变了，
+        没必要等满一个检测周期。原来没有这个口子，只能干等 _current_interval，
+        最坏情况下要 5 分钟才发现掉线（2026-12-16 实测踩到）。
+        """
+        self._wake_event.set()
 
     def start(self) -> None:
         """启动重连服务"""
@@ -258,6 +288,7 @@ class ReconnectService:
             return True
 
         self._stop_event.set()
+        self._wake_event.set()   # 立刻打断等待，别让 stop 干等一个检测周期
         self._is_running = False
 
         if self._thread is not None:
@@ -396,7 +427,9 @@ class ReconnectService:
                 self.logger.error(f"重连服务异常: {e}")
 
             # 等待下一次检测（使用动态间隔）
-            self._stop_event.wait(self._current_interval)
+            # 用 _wake_event 而不是单纯 sleep：心跳失败时能立刻醒来检测
+            self._wake_event.wait(self._current_interval)
+            self._wake_event.clear()
 
     def update_config(self, check_interval: int = None, cooldown: int = None) -> None:
         """更新配置"""

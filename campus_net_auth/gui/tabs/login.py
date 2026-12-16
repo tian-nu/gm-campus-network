@@ -335,10 +335,14 @@ class LoginTab(Frame):
             self.after(0, lambda: self.on_login_finished(False, f"登录异常: {e}"))
 
     def _show_proxy_warning(self) -> None:
-        """显示代理警告（必须在主线程调用）"""
+        """显示代理警告（必须在主线程调用）
+
+        只有"环境变量代理"才会走到这里——系统代理和本地代理端口不影响认证
+        （请求都强制直连），不再打扰用户。
+        """
         self.proxy_warning_label.pack(pady=(5, 0))
         self._proxy_warned = True
-        self.logger.warning("检测到代理已开启")
+        self.logger.warning("检测到环境变量代理，可能影响认证")
 
     def _on_minimize_click(self) -> None:
         """最小化按钮点击"""

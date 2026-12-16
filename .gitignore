@@ -42,6 +42,7 @@ htmlcov/
 
 # Logs
 *.log
+*.log.*
 campus_net.log
 
 # User config (contains sensitive data)
