@@ -66,7 +66,7 @@ class TestHeartbeatServiceProperties:
                 f"Interval {actual_interval} differs too much from configured {interval}"
 
     @given(st.floats(min_value=0.5, max_value=2.0))
-    @settings(max_examples=50)
+    @settings(max_examples=50, deadline=None)
     def test_thread_graceful_shutdown_heartbeat(self, timeout):
         """
         **Feature: campus-net-refactor, Property 5: Thread graceful shutdown**
@@ -74,12 +74,18 @@ class TestHeartbeatServiceProperties:
 
         For any running heartbeat thread, calling stop should terminate
         the thread within a reasonable timeout period.
+
+        注意 patch 目标是 ``requests.Session.get``：心跳现在复用 Session，
+        patch ``requests.get`` 不生效，mock 落空后线程会真的去连外网，
+        stop() 时卡在网络请求里，在慢环境（CI 的 Python 3.10）上偶发超时。
         """
         service = HeartbeatService(interval=10)  # 长间隔，不会自然结束
 
-        with patch('requests.get') as mock_get:
+        with patch('requests.Session.get') as mock_get:
             mock_response = Mock()
             mock_response.status_code = 200
+            mock_response.__enter__ = lambda self: self
+            mock_response.__exit__ = lambda *a: False
             mock_get.return_value = mock_response
 
             service.start()
@@ -184,9 +190,11 @@ class TestHeartbeatServiceUnit:
         """测试启动和停止"""
         service = HeartbeatService(interval=1)
 
-        with patch('requests.get') as mock_get:
+        with patch('requests.Session.get') as mock_get:
             mock_response = Mock()
             mock_response.status_code = 200
+            mock_response.__enter__ = lambda self: self
+            mock_response.__exit__ = lambda *a: False
             mock_get.return_value = mock_response
 
             service.start()
@@ -199,9 +207,11 @@ class TestHeartbeatServiceUnit:
         """测试重复启动"""
         service = HeartbeatService(interval=10)
 
-        with patch('requests.get') as mock_get:
+        with patch('requests.Session.get') as mock_get:
             mock_response = Mock()
             mock_response.status_code = 200
+            mock_response.__enter__ = lambda self: self
+            mock_response.__exit__ = lambda *a: False
             mock_get.return_value = mock_response
 
             service.start()
