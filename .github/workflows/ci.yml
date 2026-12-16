@@ -75,6 +75,10 @@ jobs:
     runs-on: windows-latest
     needs: [test, lint]
     if: startsWith(github.ref, 'refs/tags/v')
+    env:
+      # runner 默认控制台是 cp1252，脚本里的中文 print 会 UnicodeEncodeError
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v4
 

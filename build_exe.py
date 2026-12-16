@@ -10,6 +10,15 @@ import sys
 import subprocess
 import shutil
 
+# 这个脚本到处 print 中文。GitHub Actions 的 Windows runner 默认控制台编码是
+# cp1252，一遇到中文就 UnicodeEncodeError 直接挂掉（本地中文 Windows 是 cp936，
+# 所以一直没暴露）。这里把 stdout/stderr 强制成 UTF-8，并关掉编码错误中断。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 # 项目根目录
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 # .venv Python 路径
@@ -33,7 +42,8 @@ def _installed_packages(python_exe):
     """取已安装包名集合（小写），用于判断依赖是否齐"""
     result = subprocess.run(
         [python_exe, '-m', 'pip', 'list', '--format=freeze'],
-        capture_output=True, text=True
+        capture_output=True, text=True, encoding='utf-8', errors='replace',
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
     )
     names = set()
     for line in result.stdout.splitlines():
@@ -148,7 +158,9 @@ def build_exe(python_exe):
     print()
 
     result = subprocess.run(args, capture_output=True, text=True,
-                            cwd=PROJECT_ROOT)
+                            encoding="utf-8", errors="replace",
+                            cwd=PROJECT_ROOT,
+                            env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 
     if result.returncode == 0:
         print("[OK] 打包成功！")
